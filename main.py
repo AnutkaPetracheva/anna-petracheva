@@ -1,169 +1,93 @@
-import os
-from typing import Tuple
-
-import numpy as np
 import pandas as pd
-from sklearn.model_selection import StratifiedKFold
+import numpy as np
+import re
+from catboost import CatBoostRanker, Pool
 
+SEED = 993
+MODEL_PARAMS = {
+    'iterations': 120,
+    'learning_rate': 0.1,
+    'depth': 16, 
+    'loss_function': 'YetiRank',
+    'eval_metric': 'NDCG:top=10',
+    'random_seed': SEED,
+    'logging_level': 'Silent'
+}
 
-ACTIONS = ["Mens E-Mail", "Womens E-Mail", "No E-Mail"]
-SUBMISSION_COLS = ["p_mens_email", "p_womens_email", "p_no_email"]
+def clean_text(text):
+    if pd.isna(text):
+        return ""
+    text = str(text).lower().strip()
+    if text in ['none', 'nan', 'null', '']:
+        return ""
+    text = re.sub(r'<[^>]+>', ' ', text)
+    text = re.sub(r'[^a-z0-9\s]', '', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
 
+def calc_overlap(row, col_query, col_text):
+    query_words = set(row[col_query].split())
+    text_words = set(row[col_text].split())
+    if not query_words or not text_words:
+        return 0
+    return len(query_words.intersection(text_words))
 
-def get_project_paths() -> Tuple[str, str]:
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    data_dir = os.path.join(base_dir, "data")
-    results_dir = os.path.join(base_dir, "results")
-    os.makedirs(results_dir, exist_ok=True)
-    return data_dir, results_dir
-
-
-def load_data(data_dir: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    train_path = os.path.join(data_dir, "train.csv")
-    test_path = os.path.join(data_dir, "test.csv")
-    return pd.read_csv(train_path), pd.read_csv(test_path)
-
-
-def build_policy(
-    data: pd.DataFrame,
-    base_mens: float,
-    base_womens: float,
-    base_none: float,
-    boost: float,
-) -> np.ndarray:
-    """Строит стохастическую политику с персонализацией по mens/womens."""
-    n = len(data)
-    probs = np.zeros((n, 3))
-
-    probs[:, 0] = base_mens
-    probs[:, 1] = base_womens
-    probs[:, 2] = base_none
-
-    mens_mask = data["mens"] == 1
-    womens_mask = data["womens"] == 1
-    both_mask = mens_mask & womens_mask
-
-    only_mens = mens_mask & ~womens_mask
-    probs[only_mens, 0] += boost
-    probs[only_mens, 1] -= boost * 0.5
-    probs[only_mens, 2] -= boost * 0.5
-
-    only_womens = womens_mask & ~mens_mask
-    probs[only_womens, 1] += boost
-    probs[only_womens, 0] -= boost * 0.5
-    probs[only_womens, 2] -= boost * 0.5
-
-    if both_mask.sum() > 0:
-        history_median = data["history"].median()
-        high_history = data["history"] > history_median
-
-        high_both = both_mask & high_history
-        probs[high_both, 0] += boost * 0.7
-        probs[high_both, 1] -= boost * 0.35
-        probs[high_both, 2] -= boost * 0.35
-
-        low_both = both_mask & ~high_history
-        probs[low_both, 1] += boost * 0.7
-        probs[low_both, 0] -= boost * 0.35
-        probs[low_both, 2] -= boost * 0.35
-
-    probs = np.clip(probs, 0.01, 1.0)
-    probs = probs / probs.sum(axis=1, keepdims=True)
-
-    return probs
-
-
-def compute_snips(data: pd.DataFrame, probs: np.ndarray) -> float:
-    actions = data["segment"].values
-    rewards = data["visit"].values.astype(float)
-    action_to_idx = {a: i for i, a in enumerate(ACTIONS)}
-    mu = 1.0 / 3.0
-
-    w, wr = [], []
-    for i in range(len(data)):
-        idx = action_to_idx[actions[i]]
-        wi = probs[i, idx] / mu
-        w.append(wi)
-        wr.append(wi * rewards[i])
-
-    v_snips = np.sum(wr) / np.sum(w)
-
-    static_values = {}
-    for a in ACTIONS:
-        mask = actions == a
-        static_values[a] = rewards[mask].mean() if mask.sum() > 0 else 0.0
-    v_best_static = max(static_values.values())
-
-    return v_snips - v_best_static
-
-
-def tune_params(train: pd.DataFrame) -> Tuple[float, float, float, float]:
-    """Подбор параметров политики по 3-fold CV."""
-    skf = StratifiedKFold(n_splits=3, shuffle=True, random_state=42)
-
-    base_mens_grid = [0.40, 0.45, 0.50, 0.55, 0.60]
-    boost_grid = [0.20, 0.30, 0.40, 0.50]
-
-    best_score = -1e9
-    best_params = None
-
-    for base_mens in base_mens_grid:
-        for boost in boost_grid:
-            base_womens = (1.0 - base_mens) * 0.6
-            base_none = (1.0 - base_mens) * 0.4
-
-            fold_scores = []
-            for _, val_idx in skf.split(train, train["segment"]):
-                val_fold = train.iloc[val_idx]
-                probs = build_policy(val_fold, base_mens, base_womens, base_none, boost)
-                score = compute_snips(val_fold, probs)
-                fold_scores.append(score)
-
-            mean_score = np.mean(fold_scores)
-            if mean_score > best_score:
-                best_score = mean_score
-                best_params = (base_mens, boost)
-
-    best_mens, best_boost = best_params
-    best_womens = (1.0 - best_mens) * 0.6
-    best_none = (1.0 - best_mens) * 0.4
-
-    return best_mens, best_womens, best_none, best_boost
-
-
-def create_submission(
-    ids: np.ndarray,
-    policy_probs: np.ndarray,
-    results_dir: str,
-) -> None:
-    submission = pd.DataFrame({
-        "id": ids,
-        "p_mens_email": policy_probs[:, 0],
-        "p_womens_email": policy_probs[:, 1],
-        "p_no_email": policy_probs[:, 2],
-    })
-
-    probs_sum = submission[SUBMISSION_COLS].sum(axis=1)
-    submission[SUBMISSION_COLS] = submission[SUBMISSION_COLS].div(probs_sum, axis=0)
-
-    out_path = os.path.join(results_dir, "submission.csv")
-    submission.to_csv(out_path, index=False)
-
+def prepare_features(df):
+    print("  Processing text columns...")
+    text_cols = ['query', 'product_title', 'product_description']
+    for col in text_cols:
+        df[f'{col}_clean'] = df[col].apply(clean_text)
+    
+    print("  Generating overlap features...")
+    df['title_overlap'] = df.apply(lambda x: calc_overlap(x, 'query_clean', 'product_title_clean'), axis=1)
+    df['desc_overlap'] = df.apply(lambda x: calc_overlap(x, 'query_clean', 'product_description_clean'), axis=1)
+    
+    df['query_len_clean'] = df['query_clean'].apply(lambda x: len(x.split()))
+    df['title_len_clean'] = df['product_title_clean'].apply(lambda x: len(str(x).split()))
+    
+    # Ratio
+    df['title_overlap_ratio'] = df['title_overlap'] / df['query_len_clean'].replace(0, 1)
+    
+    return df
 
 def main():
-    data_dir, results_dir = get_project_paths()
-    train, test = load_data(data_dir)
+    print("Loading data...")
+    try:
+        train_df = pd.read_csv('train.csv')
+        test_df = pd.read_csv('test.csv')
+    except FileNotFoundError:
+        print("Error: train.csv or test.csv not found.")
+        return
 
-    best_mens, best_womens, best_none, best_boost = tune_params(train)
+    train_df.fillna('', inplace=True)
+    test_df.fillna('', inplace=True)
 
-    train_probs = build_policy(train, best_mens, best_womens, best_none, best_boost)
-    train_score = compute_snips(train, train_probs)
+    print("Feature Engineering (Train)...")
+    train_df = prepare_features(train_df)
+    
+    print("Feature Engineering (Test)...")
+    test_df = prepare_features(test_df)
 
-    test_probs = build_policy(test, best_mens, best_womens, best_none, best_boost)
-    create_submission(test["id"].values, test_probs, results_dir)
+    features = ['title_overlap', 'title_overlap_ratio', 'desc_overlap', 'query_len_clean', 'title_len_clean']
+    
+    X_full = train_df[features]
+    y_full = train_df['relevance']
+    queries_full = train_df['query_id']
 
-    print(f"Train SNIPS score: {train_score:.6f}")
+    full_pool = Pool(data=X_full, label=y_full, group_id=queries_full)
+    test_pool = Pool(data=test_df[features], group_id=test_df['query_id'])
 
+    print(f"Training CatBoostRanker (Depth={MODEL_PARAMS['depth']})...")
+    final_model = CatBoostRanker(**MODEL_PARAMS)
+    final_model.fit(full_pool)
 
-if __name__ == "__main__":
+    print("Predicting...")
+    test_df['prediction'] = final_model.predict(test_pool)
+
+    submission = test_df[['id', 'prediction']]
+    submission.to_csv('submission.csv', index=False)
+    
+    print("submission.csv saved.")
+
+if __name__ == '__main__':
     main()
