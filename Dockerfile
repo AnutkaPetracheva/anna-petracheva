@@ -1,12 +1,20 @@
-FROM python:3.10-slim
+FROM python:3.11-slim
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends libgomp1 tini \
+  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py .
-COPY train.csv .
-COPY test.csv .
+COPY src ./src
 
-CMD ["python", "main.py"]
+ENV DATA_DIR=/data
+ENV OUTPUT_DIR=/output
+ENV MODEL_DIR=/models
+ENV SEED=322
+
+ENTRYPOINT ["/usr/bin/tini","--"]
+CMD ["python","-m","src.run"]
